@@ -8,3 +8,4 @@ src-tauri/gen/apple/Pods
 .env
 .env.*
 !.env.example
+src-tauri/tauri-plugin-saved-browser/.tauri
