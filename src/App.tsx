@@ -51,6 +51,7 @@ import {
   printDocument,
   publicationFromHeader,
   saveFile,
+  stageSave,
 } from "./gmail";
 import { parseEmailHtml, parsePlainText } from "./parse";
 import { generatePdf } from "./pdf/layout";
@@ -956,13 +957,17 @@ export default function App() {
   const exportOutput = useCallback(async () => {
     if (!output) return;
     const ext = output.format;
-    const path = await save({
-      defaultPath: outputFileName(ext),
-      filters: [{ name: ext.toUpperCase(), extensions: [ext] }],
-    });
-    if (!path) return;
+    const name = outputFileName(ext);
+    setError(null);
     try {
-      await saveFile(path, toBase64(output.bytes));
+      const bytes = toBase64(output.bytes);
+      const exported = await stageSave(name, bytes);
+      const path = await save({
+        defaultPath: name,
+        filters: [{ name: ext.toUpperCase(), extensions: [ext] }],
+      });
+      if (!path) return;
+      if (!exported) await saveFile(path, bytes);
       logInfo("save", `Wrote ${output.bytes.length.toLocaleString()} bytes to ${path}`);
     } catch (e) {
       fail("save", e);

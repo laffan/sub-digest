@@ -60,6 +60,15 @@ export function fetchImageB64(imageUrl: string): Promise<string> {
   return invoke<string>("fetch_image", { imageUrl });
 }
 
+/**
+ * Call before opening the save dialog, with the file name it will suggest. True
+ * on iOS, where the dialog exports the document itself and there's nothing to
+ * write afterwards; false elsewhere, where `saveFile` does the writing.
+ */
+export function stageSave(name: string, bytesB64: string): Promise<boolean> {
+  return invoke<boolean>("stage_save", { name, bytesB64 });
+}
+
 /** Writes a generated document (PDF or EPUB) to a path the user picked. */
 export function saveFile(path: string, bytesB64: string): Promise<void> {
   return invoke<void>("save_file", { path, bytesB64 });

@@ -37,6 +37,7 @@ pub fn run() {
             gmail::gmail_get_body,
             gmail::fetch_image,
             gmail::save_file,
+            gmail::stage_save,
             saved::saved_open,
             saved::saved_bounds,
             saved::saved_back,

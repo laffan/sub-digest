@@ -664,6 +664,39 @@ pub async fn save_file(path: String, bytes_b64: String) -> Result<(), String> {
     std::fs::write(&path, bytes).map_err(|e| format!("could not write {path}: {e}"))
 }
 
+/// On iOS, puts the finished document where the save dialog will pick it up,
+/// and says that it has. Everywhere else it does nothing and returns false.
+///
+/// iOS has no "choose a path to write to", only "export this file". The dialog
+/// plugin exports `Documents/<name>`, making an empty one if it isn't there and
+/// leaving the app to write to wherever it landed. But that's a folder the app
+/// has no standing permission for — iCloud Drive, say. With the real document
+/// already in place, iOS copies it there itself and nothing is left to write.
+///
+/// The staged copy stays until the next save replaces it: a file provider may
+/// still be reading it when the dialog closes.
+#[tauri::command]
+pub async fn stage_save(app: AppHandle, name: String, bytes_b64: String) -> Result<bool, String> {
+    if !cfg!(target_os = "ios") {
+        return Ok(false);
+    }
+    // A bare file name, whatever was passed.
+    let name = std::path::Path::new(&name)
+        .file_name()
+        .ok_or_else(|| format!("bad file name: {name}"))?;
+    let bytes = STANDARD
+        .decode(bytes_b64)
+        .map_err(|e| format!("bad document payload: {e}"))?;
+    let dir = app
+        .path()
+        .document_dir()
+        .map_err(|e| format!("no documents folder: {e}"))?;
+    std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(dir.join(name), bytes))
+        .map_err(|e| format!("could not prepare the document for saving: {e}"))?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
