@@ -1,4 +1,4 @@
-mod anthropic;
+mod agent;
 mod gmail;
 mod log;
 mod met;
@@ -47,9 +47,9 @@ pub fn run() {
             saved::saved_fetch,
             met::met_search,
             print::print_file,
-            anthropic::anthropic_test,
-            anthropic::anthropic_process,
-            anthropic::anthropic_triage,
+            agent::agent_test,
+            agent::agent_process,
+            agent::agent_triage,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -1,12 +1,14 @@
-import { useState } from "react";
+import { useEffect, useRef, useState, type SetStateAction } from "react";
 import { NORMALIZE, emptyFilter, filterLabel, filterSummary } from "../filters";
 import type { FilterField, MailFilter } from "../types";
 
 interface Props {
   filters: MailFilter[];
-  /** Whether an Anthropic key is set; the agent can't run without one. */
+  /** Whether the agent's provider has a key; the agent can't run without one. */
   hasKey: boolean;
-  onChange: (filters: MailFilter[]) => void;
+  /** Whose key that is, for saying it's missing. */
+  providerLabel: string;
+  onChange: (filters: SetStateAction<MailFilter[]>) => void;
   onClose: () => void;
 }
 
@@ -29,22 +31,24 @@ const AGENT_EXAMPLES = [
   "Skip anything on the publication's own site; take only the outside links.",
 ];
 
-export function FilterEditorModal({ filters, hasKey, onChange, onClose }: Props) {
+export function FilterEditorModal({ filters, hasKey, providerLabel, onChange, onClose }: Props) {
   // One filter open at a time: the rest stay as a list you can read at a
   // glance. Opening starts on the first, so the editor isn't a wall of rows.
   const [openId, setOpenId] = useState<string | null>(filters[0]?.id ?? null);
 
-  const update = (id: string, patch: Partial<MailFilter>) =>
-    onChange(filters.map((f) => (f.id === id ? { ...f, ...patch } : f)));
+  const edit = (id: string, change: (f: MailFilter) => MailFilter) =>
+    onChange((fs) => fs.map((f) => (f.id === id ? change(f) : f)));
+
+  const update = (id: string, patch: Partial<MailFilter>) => edit(id, (f) => ({ ...f, ...patch }));
 
   const addFilter = () => {
     const added = emptyFilter("");
-    onChange([...filters, added]);
+    onChange((fs) => [...fs, added]);
     setOpenId(added.id); // a new filter is what you came to fill in
   };
 
   const removeFilter = (id: string) => {
-    onChange(filters.filter((f) => f.id !== id));
+    onChange((fs) => fs.filter((f) => f.id !== id));
     if (openId === id) setOpenId(null);
   };
 
@@ -110,7 +114,7 @@ export function FilterEditorModal({ filters, hasKey, onChange, onClose }: Props)
 
               {f.id === openId && (
                 <div className="filter-card-body" id={`filter-body-${f.id}`}>
-                  <RuleList filter={f} onUpdate={(patch) => update(f.id, patch)} />
+                  <RuleList filter={f} onEdit={(change) => edit(f.id, change)} />
 
                   <div className="filter-agent">
                     <div className="filter-toggles">
@@ -154,7 +158,7 @@ export function FilterEditorModal({ filters, hasKey, onChange, onClose }: Props)
                       <>
                         {!hasKey && (
                           <p className="hint warn">
-                            No Anthropic API key set — add one under Settings for the agent to run.
+                            No {providerLabel} API key set — add one under Settings for the agent to run.
                           </p>
                         )}
                         <textarea
@@ -238,11 +242,11 @@ function CaretIcon() {
 
 interface RuleListProps {
   filter: MailFilter;
-  onUpdate: (patch: Partial<MailFilter>) => void;
+  onEdit: (change: (f: MailFilter) => MailFilter) => void;
 }
 
 /** A filter's rules, and the row that adds another. */
-function RuleList({ filter, onUpdate }: RuleListProps) {
+function RuleList({ filter, onEdit }: RuleListProps) {
   const [type, setType] = useState<FilterField>("domains");
   const [value, setValue] = useState("");
 
@@ -252,12 +256,21 @@ function RuleList({ filter, onUpdate }: RuleListProps) {
 
   const add = () => {
     if (!candidate || duplicate) return;
-    onUpdate({ [type]: [...filter[type], candidate] });
+    onEdit((f) => ({ ...f, [type]: [...f[type], candidate] }));
     setValue("");
   };
 
+  // A rule typed but never added is still meant. Closing the editor or the card
+  // used to drop it without a word, leaving a filter that was ticked and yet
+  // matched nothing — so whatever is in the box goes in on the way out.
+  const addRef = useRef(add);
+  useEffect(() => {
+    addRef.current = add;
+  });
+  useEffect(() => () => addRef.current(), []);
+
   const remove = (field: FilterField, dropped: string) =>
-    onUpdate({ [field]: filter[field].filter((v) => v !== dropped) });
+    onEdit((f) => ({ ...f, [field]: f[field].filter((v) => v !== dropped) }));
 
   // Grouped by type, in the order the types are listed.
   const rules = RULE_TYPES.flatMap(({ field, label }) =>
@@ -268,7 +281,7 @@ function RuleList({ filter, onUpdate }: RuleListProps) {
     <>
       <ul className="rules">
         {rules.length === 0 ? (
-          <li className="rules-empty">No rules yet.</li>
+          <li className="rules-empty">No rules yet — add one so this filter has mail to find.</li>
         ) : (
           rules.map((rule) => (
             <li className="rule" key={`${rule.field}:${rule.value}`}>

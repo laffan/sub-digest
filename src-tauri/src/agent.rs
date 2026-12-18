@@ -1,4 +1,5 @@
-//! Anthropic Messages API access for the per-newsletter agent.
+//! The per-newsletter agent, on either Anthropic's Messages API or OpenAI's
+//! Responses API — whichever the user picked in Settings.
 //!
 //! Some newsletters (link roundups, heavily-templated layouts) don't map onto
 //! the default HTML parser. For those, the user can assign an agent with custom
@@ -22,9 +23,11 @@ use tauri::AppHandle;
 
 const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
-/// The agent runs on Haiku only — fast, cheap, and paired with a strict
-/// capture-only prompt it reformats/scrapes without inventing content.
-const MODEL: &str = "claude-haiku-4-5";
+const OPENAI_URL: &str = "https://api.openai.com/v1/responses";
+/// OpenAI's models think before they answer, and that comes out of the same
+/// output allowance as the answer does. This is the headroom OpenAI suggests
+/// leaving for it; without it a long link list is cut off partway.
+const OPENAI_REASONING_TOKENS: u64 = 25_000;
 const MAX_CONTENT_CHARS: usize = 60_000;
 /// Cap on one scraped article. This used to be 20k because every character was
 /// about to be spent as model input *and* re-emitted as output; now the text
@@ -38,7 +41,7 @@ const MAX_CONCURRENT_FETCHES: usize = 4;
 const MAX_FETCH_CHARS: usize = 2_000_000;
 
 const CONNECT_TIMEOUT_SECS: u64 = 20;
-/// A long newsletter on Haiku is well inside this; it exists so a stalled
+/// A long newsletter on a small model is well inside this; it exists so a stalled
 /// connection can't wedge a whole digest run.
 const REQUEST_TIMEOUT_SECS: u64 = 120;
 const FETCH_TIMEOUT_SECS: u64 = 45;
@@ -179,6 +182,73 @@ fn triage_schema() -> Value {
     })
 }
 
+/// Whose API a call goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    Anthropic,
+    OpenAi,
+}
+
+impl Provider {
+    fn name(self) -> &'static str {
+        match self {
+            Provider::Anthropic => "Anthropic",
+            Provider::OpenAi => "OpenAI",
+        }
+    }
+}
+
+/// The agent as Settings has it: whose API, which model, and the key for it.
+/// The models on offer are listed in `src/agent.ts`. Deliberately not `Debug`,
+/// so the key can't be printed by accident.
+#[derive(Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentConfig {
+    provider: Provider,
+    model: String,
+    api_key: String,
+}
+
+/// One prompt in, structured JSON out, phrased the way the provider wants it.
+/// `schema` is the shape's name and the shape itself.
+fn request_body(
+    agent: &AgentConfig,
+    system: &str,
+    user: &str,
+    schema: (&str, Value),
+    max_tokens: u64,
+) -> Value {
+    let (name, schema) = schema;
+    match agent.provider {
+        Provider::Anthropic => json!({
+            "model": agent.model,
+            "max_tokens": max_tokens,
+            "temperature": 0,
+            "system": system,
+            "output_config": { "format": { "type": "json_schema", "schema": schema } },
+            "messages": [{ "role": "user", "content": user }],
+            "stream": true,
+        }),
+        Provider::OpenAi => json!({
+            "model": agent.model,
+            "max_output_tokens": max_tokens + OPENAI_REASONING_TOKENS,
+            // The lowest setting every model on offer accepts; some refuse
+            // "none". Copying links out of an email needs no more than this.
+            "reasoning": { "effort": "low" },
+            "instructions": system,
+            "input": user,
+            "text": { "format": {
+                "type": "json_schema", "name": name, "strict": true, "schema": schema,
+            } },
+            // Responses are kept on OpenAI's side by default, and this one is
+            // made from somebody's mail.
+            "store": false,
+            "stream": true,
+        }),
+    }
+}
+
 /// What the triage pass decided about one harvested link.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -244,13 +314,14 @@ fn http() -> &'static reqwest::Client {
     })
 }
 
-fn error_message(status: reqwest::StatusCode, body: &str) -> String {
+fn error_message(provider: Provider, status: reqwest::StatusCode, body: &str) -> String {
+    let name = provider.name();
     if let Ok(v) = serde_json::from_str::<Value>(body) {
         if let Some(msg) = v["error"]["message"].as_str() {
-            return format!("Anthropic API error ({status}): {msg}");
+            return format!("{name} API error ({status}): {msg}");
         }
     }
-    format!("Anthropic API error ({status}): {body}")
+    format!("{name} API error ({status}): {body}")
 }
 
 /// Spells out *why* a request failed. reqwest's own message stops at
@@ -320,8 +391,59 @@ impl StreamedMessage {
 }
 
 /// Folds one SSE payload into the message being assembled. Anything not
-/// carrying content or bookkeeping (`ping`, block starts/stops) is ignored.
-fn apply_event(event: &Value, msg: &mut StreamedMessage) -> Result<(), String> {
+/// carrying content or bookkeeping is ignored.
+fn apply_event(
+    provider: Provider,
+    event: &Value,
+    msg: &mut StreamedMessage,
+) -> Result<(), String> {
+    match provider {
+        Provider::Anthropic => apply_anthropic_event(event, msg),
+        Provider::OpenAi => apply_openai_event(event, msg),
+    }
+}
+
+/// OpenAI's half. The text arrives in deltas, but is only good once the
+/// response is reported complete: one that failed or ran out of room has
+/// already streamed part of an answer.
+fn apply_openai_event(event: &Value, msg: &mut StreamedMessage) -> Result<(), String> {
+    let response = &event["response"];
+    match event["type"].as_str().unwrap_or("") {
+        "response.output_text.delta" => {
+            msg.text.push_str(event["delta"].as_str().unwrap_or(""));
+        }
+        "response.refusal.delta" => msg.stop_reason = "refusal".to_string(),
+        "response.completed" => {
+            if msg.stop_reason != "refusal" {
+                msg.stop_reason = "completed".to_string();
+            }
+            msg.input_tokens = response["usage"]["input_tokens"].as_u64().unwrap_or(0);
+            msg.output_tokens = response["usage"]["output_tokens"].as_u64().unwrap_or(0);
+        }
+        "response.incomplete" => {
+            let reason = response["incomplete_details"]["reason"]
+                .as_str()
+                .unwrap_or("no reason given");
+            return Err(format!("OpenAI stopped before finishing ({reason})"));
+        }
+        "response.failed" | "error" => {
+            let detail = [
+                &response["error"]["message"],
+                &event["message"],
+                &event["error"]["message"],
+            ]
+            .into_iter()
+            .find_map(|v| v.as_str())
+            .unwrap_or("unknown streaming error");
+            return Err(format!("OpenAI stream error: {detail}"));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Anthropic's half.
+fn apply_anthropic_event(event: &Value, msg: &mut StreamedMessage) -> Result<(), String> {
     match event["type"].as_str().unwrap_or("") {
         "message_start" => {
             let usage = &event["message"]["usage"];
@@ -355,13 +477,18 @@ fn apply_event(event: &Value, msg: &mut StreamedMessage) -> Result<(), String> {
 /// silent while the model works is exactly what an idle-connection timeout
 /// somewhere in the path kills, and the first-token timing it records says
 /// whether a slow call was slow to start or slow to finish.
-async fn read_stream(resp: reqwest::Response, started: Instant) -> Result<StreamedMessage, String> {
+async fn read_stream(
+    provider: Provider,
+    resp: reqwest::Response,
+    started: Instant,
+) -> Result<StreamedMessage, String> {
+    let name = provider.name();
     let mut msg = StreamedMessage::default();
     let mut buffer = String::new();
     let mut body = resp.bytes_stream();
 
     while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(|e| format!("Anthropic stream cut short: {}", describe(&e)))?;
+        let chunk = chunk.map_err(|e| format!("{name} stream cut short: {}", describe(&e)))?;
         buffer.push_str(&String::from_utf8_lossy(&chunk));
 
         // SSE events are separated by a blank line.
@@ -374,33 +501,42 @@ async fn read_stream(resp: reqwest::Response, started: Instant) -> Result<Stream
                     continue;
                 }
                 let event: Value = serde_json::from_str(data)
-                    .map_err(|e| format!("bad Anthropic stream event: {e}"))?;
-                if msg.text.is_empty() && event["type"] == "content_block_delta" {
+                    .map_err(|e| format!("bad {name} stream event: {e}"))?;
+                let waiting = msg.text.is_empty();
+                apply_event(provider, &event, &mut msg)?;
+                if waiting && !msg.text.is_empty() {
                     msg.first_token_secs = started.elapsed().as_secs_f32();
                 }
-                apply_event(&event, &mut msg)?;
             }
         }
+    }
+    if msg.stop_reason.is_empty() {
+        return Err(format!("{name} stream ended before the reply was finished"));
     }
     Ok(msg)
 }
 
-async fn call(app: &AppHandle, api_key: &str, body: Value) -> Result<StreamedMessage, String> {
-    if api_key.trim().is_empty() {
-        return Err("no Anthropic API key set".to_string());
+async fn call(
+    app: &AppHandle,
+    agent: &AgentConfig,
+    body: Value,
+) -> Result<StreamedMessage, String> {
+    let name = agent.provider.name();
+    let key = agent.api_key.trim();
+    if key.is_empty() {
+        return Err(format!("no {name} API key set"));
     }
     let mut attempt: u32 = 1;
     loop {
         let started = Instant::now();
-        let mut streaming = body.clone();
-        streaming["stream"] = json!(true);
-        let sent = http()
-            .post(ANTHROPIC_URL)
-            .header("x-api-key", api_key.trim())
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .json(&streaming)
-            .send()
-            .await;
+        let request = match agent.provider {
+            Provider::Anthropic => http()
+                .post(ANTHROPIC_URL)
+                .header("x-api-key", key)
+                .header("anthropic-version", ANTHROPIC_VERSION),
+            Provider::OpenAi => http().post(OPENAI_URL).bearer_auth(key),
+        };
+        let sent = request.json(&body).send().await;
 
         match sent {
             // A transport failure means the exchange didn't complete — most
@@ -421,7 +557,7 @@ async fn call(app: &AppHandle, api_key: &str, body: Value) -> Result<StreamedMes
                 tokio::time::sleep(wait).await;
                 attempt += 1;
             }
-            Err(e) => return Err(format!("Anthropic request failed: {}", describe(&e))),
+            Err(e) => return Err(format!("{name} request failed: {}", describe(&e))),
             Ok(resp) if attempt < MAX_ATTEMPTS && retriable(resp.status()) => {
                 let status = resp.status();
                 let wait = retry_after(&resp).unwrap_or_else(|| backoff(attempt));
@@ -440,15 +576,16 @@ async fn call(app: &AppHandle, api_key: &str, body: Value) -> Result<StreamedMes
                 let status = resp.status();
                 if !status.is_success() {
                     let text = resp.text().await.unwrap_or_default();
-                    return Err(error_message(status, &text));
+                    return Err(error_message(agent.provider, status, &text));
                 }
-                let mut msg = read_stream(resp, started).await?;
+                let mut msg = read_stream(agent.provider, resp, started).await?;
                 msg.total_secs = started.elapsed().as_secs_f32();
                 log::info(
                     app,
                     "agent",
                     format!(
-                        "API replied in {:.1}s, first token at {:.1}s ({} in / {} out tokens, {:.0} tok/s, stop: {})",
+                        "{} replied in {:.1}s, first token at {:.1}s ({} in / {} out tokens, {:.0} tok/s, stop: {})",
+                        agent.model,
                         msg.total_secs,
                         msg.first_token_secs,
                         msg.input_tokens,
@@ -463,17 +600,25 @@ async fn call(app: &AppHandle, api_key: &str, body: Value) -> Result<StreamedMes
     }
 }
 
-/// Validates an API key with a tiny request; returns a status string.
+/// Validates the key and the model together with a tiny request. It's the same
+/// shape of request a real run makes, so a model the key has no access to fails
+/// here rather than halfway through a digest.
 #[tauri::command]
-pub async fn anthropic_test(app: AppHandle, api_key: String) -> Result<String, String> {
-    let body = json!({
-        "model": MODEL,
-        "max_tokens": 16,
-        "messages": [{ "role": "user", "content": "Reply with the single word: ok" }],
+pub async fn agent_test(app: AppHandle, agent: AgentConfig) -> Result<(), String> {
+    let schema = json!({
+        "type": "object",
+        "properties": { "ok": { "type": "boolean" } },
+        "required": ["ok"],
+        "additionalProperties": false
     });
-    log::info(&app, "agent", "Testing API key");
-    call(&app, &api_key, body).await?;
-    Ok("Connected (Claude Haiku 4.5)".to_string())
+    let body = request_body(&agent, "Set ok to true.", "Ready?", ("check", schema), 64);
+    log::info(
+        &app,
+        "agent",
+        format!("Testing the {} key with {}", agent.provider.name(), agent.model),
+    );
+    call(&app, &agent, body).await?;
+    Ok(())
 }
 
 /// Sorts a captured page's links into articles and the page's own furniture.
@@ -489,9 +634,9 @@ pub async fn anthropic_test(app: AppHandle, api_key: String) -> Result<String, S
 /// shown with a checkbox on every row, so a bad keep costs a glance and a bad
 /// drop costs an article the reader never learns was there.
 #[tauri::command]
-pub async fn anthropic_triage(
+pub async fn agent_triage(
     app: AppHandle,
-    api_key: String,
+    agent: AgentConfig,
     page_title: String,
     items: Vec<Value>,
 ) -> Result<Vec<Triaged>, String> {
@@ -515,14 +660,7 @@ pub async fn anthropic_triage(
         page_title.trim()
     );
 
-    let body = json!({
-        "model": MODEL,
-        "max_tokens": 8000,
-        "temperature": 0,
-        "system": TRIAGE_PROMPT,
-        "output_config": { "format": { "type": "json_schema", "schema": triage_schema() } },
-        "messages": [{ "role": "user", "content": user }],
-    });
+    let body = request_body(&agent, TRIAGE_PROMPT, &user, ("triage", triage_schema()), 8000);
     log::info(
         &app,
         "agent",
@@ -531,7 +669,7 @@ pub async fn anthropic_triage(
     let started = Instant::now();
     let msg = tokio::time::timeout(
         Duration::from_secs(REQUEST_TIMEOUT_SECS),
-        call(&app, &api_key, body),
+        call(&app, &agent, body),
     )
     .await
     .map_err(|_| format!("triage gave up after {REQUEST_TIMEOUT_SECS}s"))??;
@@ -602,9 +740,9 @@ pub async fn anthropic_triage(
 
 /// Turns one newsletter into digest entries — one per article it recommends.
 #[tauri::command]
-pub async fn anthropic_process(
+pub async fn agent_process(
     app: AppHandle,
-    api_key: String,
+    agent: AgentConfig,
     instructions: String,
     subject: String,
     content: String,
@@ -613,7 +751,7 @@ pub async fn anthropic_process(
     // thing; the caller falls back to the default parser on failure.
     match tokio::time::timeout(
         Duration::from_secs(AGENT_BUDGET_SECS),
-        run_agent(&app, api_key, instructions, subject.clone(), content),
+        run_agent(&app, &agent, instructions, subject.clone(), content),
     )
     .await
     {
@@ -633,7 +771,7 @@ pub async fn anthropic_process(
 
 async fn run_agent(
     app: &AppHandle,
-    api_key: String,
+    agent: &AgentConfig,
     instructions: String,
     subject: String,
     content: String,
@@ -665,7 +803,7 @@ async fn run_agent(
 
     // The one model call. Its only job is naming the links.
     let links_started = Instant::now();
-    let (links, selector) = extract_links(app, &api_key, &user).await?;
+    let (links, selector) = extract_links(app, agent, &user).await?;
     let links_secs = links_started.elapsed().as_secs_f32();
     if links.is_empty() {
         return Err("no article links found in this email".to_string());
@@ -811,19 +949,12 @@ async fn run_agent(
 /// (structured outputs) rather than free-form text we'd have to parse.
 async fn extract_links(
     app: &AppHandle,
-    api_key: &str,
+    agent: &AgentConfig,
     user: &str,
 ) -> Result<(Vec<LinkItem>, Option<String>), String> {
-    let body = json!({
-        "model": MODEL,
-        "max_tokens": 4000,
-        "temperature": 0,
-        "system": LINK_PROMPT,
-        "output_config": { "format": { "type": "json_schema", "schema": link_schema() } },
-        "messages": [{ "role": "user", "content": user }],
-    });
+    let body = request_body(agent, LINK_PROMPT, user, ("links", link_schema()), 4000);
     log::info(app, "agent", "Identifying the newsletter's links");
-    let msg = call(app, api_key, body).await?;
+    let msg = call(app, agent, body).await?;
     if msg.stop_reason == "refusal" {
         return Err("the model declined to read this newsletter".to_string());
     }
@@ -1887,6 +2018,7 @@ mod tests {
             }
         }
         check(&link_schema());
+        check(&triage_schema());
     }
 
     /// The link pass is supposed to copy URLs, not compose them; this is the
@@ -1930,7 +2062,8 @@ mod tests {
 
         let mut msg = StreamedMessage::default();
         for raw in events {
-            apply_event(&serde_json::from_str(raw).unwrap(), &mut msg).unwrap();
+            apply_event(Provider::Anthropic, &serde_json::from_str(raw).unwrap(), &mut msg)
+                .unwrap();
         }
 
         assert_eq!(msg.text, "Ogham and Hildegard");
@@ -1945,8 +2078,74 @@ mod tests {
             r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
         )
         .unwrap();
-        let err = apply_event(&event, &mut StreamedMessage::default()).unwrap_err();
+        let err = apply_event(Provider::Anthropic, &event, &mut StreamedMessage::default())
+            .unwrap_err();
         assert!(err.contains("Overloaded"), "{err}");
+    }
+
+    fn openai(events: &[&str]) -> Result<StreamedMessage, String> {
+        let mut msg = StreamedMessage::default();
+        for raw in events {
+            apply_event(Provider::OpenAi, &serde_json::from_str(raw).unwrap(), &mut msg)?;
+        }
+        Ok(msg)
+    }
+
+    #[test]
+    fn folds_an_openai_stream_together() {
+        let msg = openai(&[
+            r#"{"type":"response.created","response":{"status":"in_progress"}}"#,
+            r#"{"type":"response.output_text.delta","delta":"{\"items\":"}"#,
+            r#"{"type":"response.output_text.delta","delta":"[]}"}"#,
+            r#"{"type":"response.output_text.done","text":"{\"items\":[]}"}"#,
+            r#"{"type":"response.completed","response":{"usage":{"input_tokens":900,"output_tokens":40}}}"#,
+        ])
+        .unwrap();
+        assert_eq!(msg.text, r#"{"items":[]}"#);
+        assert_eq!(msg.stop_reason, "completed");
+        assert_eq!((msg.input_tokens, msg.output_tokens), (900, 40));
+    }
+
+    #[test]
+    fn openai_refusals_and_failures_are_not_answers() {
+        let refused = openai(&[
+            r#"{"type":"response.refusal.delta","delta":"I can't"}"#,
+            r#"{"type":"response.completed","response":{}}"#,
+        ])
+        .unwrap();
+        assert_eq!(refused.stop_reason, "refusal");
+
+        for (raw, expected) in [
+            (r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#, "max_output_tokens"),
+            (r#"{"type":"response.failed","response":{"error":{"message":"Overloaded"}}}"#, "Overloaded"),
+            (r#"{"type":"error","message":"Bad stream"}"#, "Bad stream"),
+        ] {
+            let err = openai(&[raw]).err().expect("should fail");
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn each_provider_gets_its_own_request_shape() {
+        let config = |provider: &str| -> AgentConfig {
+            serde_json::from_value(json!({ "provider": provider, "model": "m", "apiKey": "k" }))
+                .unwrap()
+        };
+        let body = |agent| request_body(&agent, "sys", "mail", ("links", link_schema()), 4000);
+
+        let a = body(config("anthropic"));
+        assert_eq!(a["system"], "sys");
+        assert_eq!(a["max_tokens"], 4000);
+        assert_eq!(a["output_config"]["format"]["schema"], link_schema());
+
+        let o = body(config("openai"));
+        assert_eq!(o["instructions"], "sys");
+        assert_eq!(o["input"], "mail");
+        assert_eq!(o["text"]["format"]["name"], "links");
+        assert_eq!(o["text"]["format"]["strict"], true);
+        assert_eq!(o["text"]["format"]["schema"], link_schema());
+        assert_eq!(o["store"], false);
+        assert!(o.get("temperature").is_none());
     }
 
     #[test]

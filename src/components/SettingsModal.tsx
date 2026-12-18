@@ -1,9 +1,15 @@
 import { useState } from "react";
-import { AGENT_MODEL_LABEL, anthropicTest } from "../anthropic";
+import {
+  PROVIDERS,
+  agentConfig,
+  agentTest,
+  type AgentProvider,
+  type AgentSettings,
+} from "../agent";
 
 interface Props {
-  anthropicKey: string;
-  onAnthropicKeyChange: (key: string) => void;
+  agent: AgentSettings;
+  onAgentChange: (agent: AgentSettings) => void;
   /** How many posts are remembered as already processed. */
   processedCount: number;
   onForgetProcessed: () => void;
@@ -13,30 +19,34 @@ interface Props {
 type TestState = { status: "idle" | "testing" | "ok" | "error"; message?: string };
 
 export function SettingsModal({
-  anthropicKey,
-  onAnthropicKeyChange,
+  agent,
+  onAgentChange,
   processedCount,
   onForgetProcessed,
   onClose,
 }: Props) {
-  const [keyDraft, setKeyDraft] = useState(anthropicKey);
   const [test, setTest] = useState<TestState>({ status: "idle" });
+  const { provider } = agent;
+  const info = PROVIDERS[provider];
 
-  const saveKey = (key: string) => {
-    setKeyDraft(key);
-    onAnthropicKeyChange(key.trim());
+  // A result is about the key and model it was run with, so it goes when they do.
+  const change = (patch: Partial<AgentSettings>) => {
+    setTest({ status: "idle" });
+    onAgentChange({ ...agent, ...patch });
   };
 
   const runTest = async () => {
-    onAnthropicKeyChange(keyDraft.trim()); // persist before testing
     setTest({ status: "testing" });
     try {
-      const msg = await anthropicTest(keyDraft.trim());
-      setTest({ status: "ok", message: msg });
+      await agentTest(agentConfig(agent));
+      setTest({ status: "ok", message: "Connected" });
     } catch (e) {
       setTest({ status: "error", message: String(e) });
     }
   };
+
+  // The fields stay put while a test runs, so its answer is about what's shown.
+  const testing = test.status === "testing";
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -54,21 +64,43 @@ export function SettingsModal({
           </button>
         </div>
 
-        <h3 className="modal-section">AI agent (Anthropic)</h3>
-        <p className="hint">
-          Link roundups parse poorly: you get a page of links instead of the reading. Add an
-          Anthropic API key to let a per-newsletter agent pick out the linked articles, which the
-          app then fetches and lays into the digest. The model runs on{" "}
-          <strong>{AGENT_MODEL_LABEL}</strong> and only ever names the links — every word in the
-          digest is scraped, never written. The key is stored only on this device.
-        </p>
+        <h3 className="modal-section">AI agent</h3>
+        <label>
+          Provider
+          <select
+            value={provider}
+            disabled={testing}
+            onChange={(e) => change({ provider: e.target.value as AgentProvider })}
+          >
+            {Object.entries(PROVIDERS).map(([id, p]) => (
+              <option key={id} value={id}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Model
+          <select
+            value={agent.models[provider]}
+            disabled={testing}
+            onChange={(e) => change({ models: { ...agent.models, [provider]: e.target.value } })}
+          >
+            {info.models.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.label}
+              </option>
+            ))}
+          </select>
+        </label>
         <label>
           API key
           <input
             type="password"
-            value={keyDraft}
-            onChange={(e) => saveKey(e.target.value)}
-            placeholder="sk-ant-…"
+            value={agent.keys[provider]}
+            disabled={testing}
+            onChange={(e) => change({ keys: { ...agent.keys, [provider]: e.target.value } })}
+            placeholder={info.keyPlaceholder}
             autoCapitalize="none"
             autoCorrect="off"
             autoComplete="off"
@@ -79,20 +111,15 @@ export function SettingsModal({
           <button
             className="secondary"
             onClick={runTest}
-            disabled={test.status === "testing" || keyDraft.trim().length === 0}
+            disabled={testing || agent.keys[provider].trim().length === 0}
           >
-            {test.status === "testing" ? "Testing…" : "Test key"}
+            {testing ? "Testing…" : "Test key"}
           </button>
           {test.status === "ok" && <span className="test-ok">✓ {test.message}</span>}
           {test.status === "error" && <span className="test-err">{test.message}</span>}
         </div>
 
         <h3 className="modal-section">Processed posts</h3>
-        <p className="hint">
-          Posts that have been fetched and parsed are remembered between sessions and shown at
-          half strength when you scan, so it's easy to see what's new. It's only a marker —
-          nothing is skipped, filtered, or unselected because of it.
-        </p>
         <div className="processed-row">
           <span className="hint">
             {processedCount === 0

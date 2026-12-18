@@ -33,7 +33,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager, State};
 
-use crate::anthropic;
+use crate::agent;
 use crate::log;
 
 /// The one browser. Only one is ever open, so it needs no more than a name.
@@ -311,7 +311,7 @@ fn checked_url(raw: &str) -> Result<url::Url, String> {
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("only http(s) addresses can be opened".to_string());
     }
-    if parsed.host_str().map(anthropic::host_blocked).unwrap_or(true) {
+    if parsed.host_str().map(agent::host_blocked).unwrap_or(true) {
         return Err("refusing to open a private or loopback address".to_string());
     }
     Ok(parsed)
@@ -682,7 +682,7 @@ pub async fn saved_fetch(
         .into_iter()
         .find(|(domain, cookie)| !cookie.is_empty() && host_matches(host, domain))
         .map(|(_, cookie)| cookie);
-    let article = anthropic::fetch_article(&app, target.as_str(), None, cookie.as_deref()).await?;
+    let article = agent::fetch_article(&app, target.as_str(), None, cookie.as_deref()).await?;
     Ok(article.markdown)
 }
 

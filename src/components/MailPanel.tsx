@@ -40,6 +40,15 @@ export function MailPanel({
   const [filtersOpen, setFiltersOpen] = useState(false);
   // What a scan would actually use: enabled, and with something to match on.
   const willScanWith = useMemo(() => activeFilters(filters), [filters]);
+  // Ticked, but with no rules: a different problem from nothing being ticked,
+  // and one that ticking it again won't fix.
+  const ruleless = filters.find((f) => f.enabled && filterIsEmpty(f));
+  const nothingToScan =
+    filters.length === 0
+      ? "No filters yet — add one under Filters to scan."
+      : ruleless
+        ? `“${filterLabel(ruleless)}” has no rules, so there’s no mail for it to find — add one under Filters → Edit Filters.`
+        : "No filter is enabled — pick one under Filters to scan.";
 
   return (
     <section className="panel posts">
@@ -87,7 +96,7 @@ export function MailPanel({
                           </span>
                         </label>
                         {f.enabled && filterIsEmpty(f) && (
-                          <span className="filter-menu-warn">nothing to match on</span>
+                          <span className="filter-menu-warn">no rules yet</span>
                         )}
                       </li>
                     ))}
@@ -120,7 +129,7 @@ export function MailPanel({
           disabled={scanning || !rangeValid || willScanWith.length === 0}
           onClick={onScan}
           title={
-            willScanWith.length === 0 ? "Enable a filter to scan with" : "Search your whole mailbox"
+            willScanWith.length === 0 ? nothingToScan : "Search your whole mailbox"
           }
         >
           {scanning ? "Scanning…" : "Scan Mail"}
@@ -128,11 +137,7 @@ export function MailPanel({
       </TimeframePicker>
 
       {willScanWith.length === 0 && (
-        <p className="hint warn">
-          {filters.length === 0
-            ? "No filters yet — add one under Filters to scan."
-            : "No filter is enabled — pick one under Filters to scan."}
-        </p>
+        <p className="hint warn">{nothingToScan}</p>
       )}
 
       {found === 0 && !scanning && willScanWith.length > 0 && (

@@ -17,7 +17,15 @@ import { CoverGallery } from "./components/CoverGallery";
 import { ContentPreview } from "./components/ContentPreview";
 import { LogPane } from "./components/LogPane";
 import { log, logError, logInfo, logWarn, type LogLevel } from "./log";
-import { anthropicProcess, anthropicTriage } from "./anthropic";
+import {
+  PROVIDERS,
+  agentConfig,
+  agentProcess,
+  agentTriage,
+  loadAgentSettings,
+  saveAgentSettings,
+  type AgentSettings,
+} from "./agent";
 import { clearProcessed, loadProcessed, markProcessed } from "./processed";
 import {
   FILTERS_KEY,
@@ -66,7 +74,6 @@ import {
 } from "./types";
 
 const SETTINGS_KEY = "subdigest.settings";
-const ANTHROPIC_KEY = "subdigest.anthropicKey";
 /** Which input the last session used; the app opens where it was left. */
 const INPUT_KEY = "subdigest.input";
 /** Matches MAX_MESSAGES in the Rust backend. */
@@ -137,7 +144,9 @@ export default function App() {
   const [filters, setFilters] = useState<MailFilter[]>(loadFilters);
   const [showFilters, setShowFilters] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
-  const [anthropicKey, setAnthropicKey] = useState(() => localStorage.getItem(ANTHROPIC_KEY) ?? "");
+  const [agentSettings, setAgentSettings] = useState<AgentSettings>(loadAgentSettings);
+  // The provider, model and key a run uses. Without a key the agent is off.
+  const ai = useMemo(() => agentConfig(agentSettings), [agentSettings]);
   const [generating, setGenerating] = useState(false);
   const [progress, setProgress] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -227,6 +236,10 @@ export default function App() {
   }, [settings]);
 
   useEffect(() => {
+    saveAgentSettings(agentSettings);
+  }, [agentSettings]);
+
+  useEffect(() => {
     localStorage.setItem(FILTERS_KEY, JSON.stringify(filters));
   }, [filters]);
 
@@ -249,7 +262,7 @@ export default function App() {
   const scanFingerprint = useMemo(() => filterFingerprint(filters), [filters]);
   useEffect(() => {
     entryCache.current.clear();
-  }, [scanFingerprint, anthropicKey]);
+  }, [scanFingerprint, ai]);
 
   // Striking material out changes what a generated document would contain —
   // except when the mark came from a click on the document itself, which
@@ -269,11 +282,6 @@ export default function App() {
     setProcessedBefore(new Set());
     setProcessedCount(0);
     logInfo("render", "Cleared the record of processed posts");
-  }, []);
-
-  const saveAnthropicKey = useCallback((key: string) => {
-    setAnthropicKey(key);
-    localStorage.setItem(ANTHROPIC_KEY, key);
   }, []);
 
   // The site on screen: what's picked, or the most recently used.
@@ -429,10 +437,10 @@ export default function App() {
       // one the harvest's own rules stand, and either way the list arrives with
       // a checkbox on every row.
       let harvested = capture.items;
-      if (anthropicKey.trim() && harvested.length > 0) {
+      if (ai.apiKey && harvested.length > 0) {
         try {
-          const verdicts = await anthropicTriage(
-            anthropicKey,
+          const verdicts = await agentTriage(
+            ai,
             capture.pageTitle,
             harvested.map((item) => ({ title: item.title, url: item.url }))
           );
@@ -523,7 +531,7 @@ export default function App() {
     } finally {
       setCapturing(false);
     }
-  }, [cap, anthropicKey, fail]);
+  }, [cap, ai, fail]);
 
   const toggleFilter = useCallback((id: string, enabled: boolean) => {
     setFilters((fs) => fs.map((f) => (f.id === id ? { ...f, enabled } : f)));
@@ -628,14 +636,14 @@ export default function App() {
         ];
       };
 
-      if (!agent?.useAgent || !anthropicKey.trim()) {
+      if (!agent?.useAgent || !ai.apiKey) {
         const entries = asPost();
         logInfo("parse", `"${p.subject}" → ${entries[0].blocks.length} blocks`);
         return entries;
       }
 
       try {
-        const found = await anthropicProcess(anthropicKey, agent.instructions, p.subject, body);
+        const found = await agentProcess(ai, agent.instructions, p.subject, body);
         // Each linked article stands on its own in the digest, under its own
         // title and byline rather than the email's subject line.
         const entries = found.map((entry, n) => ({
@@ -689,7 +697,7 @@ export default function App() {
               entries = [];
             }
           } else {
-            if (agent?.useAgent && anthropicKey.trim()) {
+            if (agent?.useAgent && ai.apiKey) {
               report(`Agent processing ${i + 1}/${selected.length}: ${p.subject}`);
             }
             entries = await readMail(p, agent);
@@ -718,7 +726,7 @@ export default function App() {
     } finally {
       setPreparing(false);
     }
-  }, [posts, filters, anthropicKey, report, fail]);
+  }, [posts, filters, ai, report, fail]);
 
   // The running order itself: the prepared entries under whichever arrangement
   // is in force. Everything downstream — the preview, the exporters, what a
@@ -1230,7 +1238,8 @@ export default function App() {
       {showFilters && (
         <FilterEditorModal
           filters={filters}
-          hasKey={anthropicKey.trim().length > 0}
+          hasKey={ai.apiKey.length > 0}
+          providerLabel={PROVIDERS[ai.provider].label}
           onChange={setFilters}
           onClose={() => setShowFilters(false)}
         />
@@ -1238,8 +1247,8 @@ export default function App() {
 
       {showSettings && (
         <SettingsModal
-          anthropicKey={anthropicKey}
-          onAnthropicKeyChange={saveAnthropicKey}
+          agent={agentSettings}
+          onAgentChange={setAgentSettings}
           processedCount={processedCount}
           onForgetProcessed={forgetProcessed}
           onClose={() => setShowSettings(false)}
