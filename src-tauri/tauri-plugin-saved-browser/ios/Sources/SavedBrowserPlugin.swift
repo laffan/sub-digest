@@ -171,6 +171,6 @@ class SavedBrowserPlugin: Plugin, WKNavigationDelegate, WKUIDelegate {
 }
 
 @_cdecl("init_plugin_saved_browser")
-func initPlugin() -> Plugin {
+public func initPlugin() -> Plugin {
   return SavedBrowserPlugin()
 }
